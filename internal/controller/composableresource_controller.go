@@ -37,14 +37,16 @@ import (
 	crov1alpha1 "github.com/CoHDI/composable-resource-operator/api/v1alpha1"
 	"github.com/CoHDI/composable-resource-operator/internal/cdi"
 	"github.com/CoHDI/composable-resource-operator/internal/utils"
+	"github.com/CoHDI/composable-resource-operator/internal/utils/devicetaintrule"
 )
 
 // ComposableResourceReconciler reconciles a ComposableResource object
 type ComposableResourceReconciler struct {
 	client.Client
-	Clientset  *kubernetes.Clientset
-	Scheme     *runtime.Scheme
-	RestConfig *rest.Config
+	Clientset             *kubernetes.Clientset
+	Scheme                *runtime.Scheme
+	RestConfig            *rest.Config
+	DeviceTaintRuleClient devicetaintrule.Interface
 }
 
 var composableResourceLog = ctrl.Log.WithName("composable_resource_controller")
@@ -136,10 +138,10 @@ func (r *ComposableResourceReconciler) performGarbageCollection(ctx context.Cont
 		if k8serrors.IsNotFound(err) {
 			composableResourceLog.Info("target node not found, start garbage collecting composableResource", "TargetNode", resource.Spec.TargetNode, "composableResource", resource.Name)
 
-			if hasTaint, err := utils.HasDeviceTaint(ctx, r.Client, resource); err != nil {
+			if hasTaint, err := utils.HasDeviceTaint(ctx, r.DeviceTaintRuleClient, resource); err != nil {
 				return false, err
 			} else if hasTaint {
-				if err := utils.DeleteDeviceTaint(ctx, r.Client, resource); err != nil {
+				if err := utils.DeleteDeviceTaint(ctx, r.DeviceTaintRuleClient, resource); err != nil {
 					return false, err
 				}
 			}
@@ -216,9 +218,8 @@ func (r *ComposableResourceReconciler) handleAttachingState(ctx context.Context,
 
 	deviceResourceType := os.Getenv("DEVICE_RESOURCE_TYPE")
 
-	driverType, err := utils.DetectGPUDriverType(ctx, r.Client, r.Clientset, r.RestConfig, resource.Spec.TargetNode)
-	if err != nil {
-		return r.requeueOnErr(resource, err, "failed to ensure nvidia driver exists on target node", "TargetNode", resource.Spec.TargetNode, "composableResource", resource.Name)
+	if err := utils.EnsureGPUDriverEnabled(ctx, r.Client); err != nil {
+		return r.requeueOnErr(resource, err, "failed to check ClusterPolicy driver configuration", "TargetNode", resource.Spec.TargetNode, "composableResource", resource.Name)
 	}
 
 	if resource.Status.DeviceID == "" {
@@ -263,23 +264,21 @@ func (r *ComposableResourceReconciler) handleAttachingState(ctx context.Context,
 			}
 		}
 	} else if deviceResourceType == "DRA" {
-		if driverType == utils.GPUDriverTypeContainer {
-			pod, reason, err := utils.FindReadyNvidiaDriverPod(ctx, r.Client, resource.Spec.TargetNode)
-			if err != nil {
-				return r.requeueOnErr(resource, err, "failed to check nvidia driver readiness", "composableResource", resource.Name)
-			}
-			if pod == nil {
-				if resource.Status.Error != reason {
-					resource.Status.Error = reason
-					if err := r.Status().Update(ctx, resource); err != nil {
-						return r.requeueOnErr(resource, err, "failed to update composableResource", "composableResource", resource.Name)
-					}
-				}
-				composableResourceLog.Info("waiting for nvidia driver Pod to become ready", "composableResource", resource.Name, "reason", reason)
-				return r.requeueAfter(10*time.Second, nil)
-			}
+		pod, reason, err := utils.FindReadyNvidiaDriverPod(ctx, r.Client, resource.Spec.TargetNode)
+		if err != nil {
+			return r.requeueOnErr(resource, err, "failed to check nvidia driver readiness", "composableResource", resource.Name)
 		}
-		if err := utils.RunNvidiaSmi(ctx, r.Client, r.Clientset, r.RestConfig, resource.Spec.TargetNode, driverType); err != nil {
+		if pod == nil {
+			if resource.Status.Error != reason {
+				resource.Status.Error = reason
+				if err := r.Status().Update(ctx, resource); err != nil {
+					return r.requeueOnErr(resource, err, "failed to update composableResource", "composableResource", resource.Name)
+				}
+			}
+			composableResourceLog.Info("waiting for nvidia driver Pod to become ready", "composableResource", resource.Name, "reason", reason)
+			return r.requeueAfter(10*time.Second, nil)
+		}
+		if err := utils.RunNvidiaSmi(ctx, r.Client, r.Clientset, r.RestConfig, resource.Spec.TargetNode); err != nil {
 			composableResourceLog.Error(err, "failed to run nvidia-smi", "composableResource", resource.Name)
 			resource.Status.Error = err.Error()
 			if err := r.Status().Update(ctx, resource); err != nil {
@@ -366,7 +365,7 @@ func (r *ComposableResourceReconciler) handleDetachingState(ctx context.Context,
 
 		// Create a DeviceTaintRule to block the GPU from being re-scheduled.
 		if deviceResourceType == "DRA" {
-			if err := utils.CreateDeviceTaint(ctx, r.Client, resource); err != nil {
+			if err := utils.CreateDeviceTaint(ctx, r.Client, r.DeviceTaintRuleClient, resource); err != nil {
 				return r.requeueOnErr(resource, err, "failed to create DeviceTaintRule", "composableResource", resource.Name)
 			}
 		}
@@ -414,7 +413,7 @@ func (r *ComposableResourceReconciler) handleDetachingState(ctx context.Context,
 
 		// Remove the DeviceTaintRule.
 		if deviceResourceType == "DRA" {
-			if err := utils.DeleteDeviceTaint(ctx, r.Client, resource); err != nil {
+			if err := utils.DeleteDeviceTaint(ctx, r.DeviceTaintRuleClient, resource); err != nil {
 				return r.requeueOnErr(resource, err, "failed to delete DeviceTaintRule", "composableResource", resource.Name)
 			}
 		}
