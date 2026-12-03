@@ -24,15 +24,16 @@ import (
 	"testing"
 
 	crov1alpha1 "github.com/CoHDI/composable-resource-operator/api/v1alpha1"
+	"github.com/CoHDI/composable-resource-operator/internal/utils/devicetaintrule"
 	gpuv1 "github.com/NVIDIA/gpu-operator/api/v1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
-	v1alpha3 "k8s.io/api/resource/v1alpha3"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -86,8 +87,45 @@ func testComposableResource(deviceUUID string) *crov1alpha1.ComposableResource {
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-0"},
 		Status:     crov1alpha1.ComposableResourceStatus{DeviceID: deviceUUID},
 		Spec:       crov1alpha1.ComposableResourceSpec{TargetNode: "worker-1"},
-		
 	}
+}
+
+type fakeDeviceTaintClient struct {
+	created map[string]devicetaintrule.TaintSpec
+	deleted map[string]bool
+	exists  map[string]bool
+}
+
+func newFakeDeviceTaintClient(existing ...string) *fakeDeviceTaintClient {
+	c := &fakeDeviceTaintClient{
+		created: map[string]devicetaintrule.TaintSpec{},
+		deleted: map[string]bool{},
+		exists:  map[string]bool{},
+	}
+	for _, name := range existing {
+		c.exists[name] = true
+	}
+	return c
+}
+
+func (f *fakeDeviceTaintClient) Create(_ context.Context, name string, spec devicetaintrule.TaintSpec) error {
+	f.created[name] = spec
+	f.exists[name] = true
+	return nil
+}
+
+func (f *fakeDeviceTaintClient) Delete(_ context.Context, name string) error {
+	f.deleted[name] = true
+	delete(f.exists, name)
+	return nil
+}
+
+func (f *fakeDeviceTaintClient) Exists(_ context.Context, name string) (bool, error) {
+	return f.exists[name], nil
+}
+
+func (f *fakeDeviceTaintClient) Version() string {
+	return "fake"
 }
 
 var _ = Describe("GPU utility functions", func() {
@@ -100,14 +138,13 @@ var _ = Describe("GPU utility functions", func() {
 		scheme = runtime.NewScheme()
 		Expect(corev1.AddToScheme(scheme)).To(Succeed())
 		Expect(resourcev1.AddToScheme(scheme)).To(Succeed())
-		Expect(v1alpha3.AddToScheme(scheme)).To(Succeed())
 		Expect(gpuv1.AddToScheme(scheme)).To(Succeed())
 		Expect(crov1alpha1.AddToScheme(scheme)).To(Succeed())
 	})
 	Describe("AccountedAppInfo", func() {
 		It("returns formated add info", func() {
 			acc_app_info := AccountedAppInfo{
-				GPUUUID: "123456789",
+				GPUUUID:     "123456789",
 				ProcessName: "process1",
 			}
 			result := acc_app_info.String()
@@ -135,30 +172,51 @@ var _ = Describe("GPU utility functions", func() {
 		})
 	})
 
-	Describe("EnsureGPUDriverExists", func() {
-		It("returns nil when an NVIDIA driver pod exists on the target node", func() {
-			pod := testPod("worker-1", corev1.PodRunning, corev1.ConditionTrue)
-			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+	Describe("EnsureGPUDriverEnabled", func() {
+		It("returns nil when the driver is enabled", func() {
+			policy := &gpuv1.ClusterPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "gpu-cluster-policy"},
+				Spec:       gpuv1.ClusterPolicySpec{Driver: gpuv1.DriverSpec{Enabled: ptr.To(true)}},
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy).Build()
 
-			err := EnsureGPUDriverExists(ctx, c, nil, nil, "worker-1")
+			err := EnsureGPUDriverEnabled(ctx, c)
+
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("returns an error when no driver or ClusterPolicy exists", func() {
-			c := fake.NewClientBuilder().WithScheme(scheme).Build()
+		It("returns an error when the driver is disabled", func() {
+			policy := &gpuv1.ClusterPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "gpu-cluster-policy"},
+				Spec:       gpuv1.ClusterPolicySpec{Driver: gpuv1.DriverSpec{Enabled: ptr.To(false)}},
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy).Build()
 
-			err := EnsureGPUDriverExists(ctx, c, nil, nil, "worker-1")
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("ClusterPolicy CR was not found. Please install GPU Operator"))
+			err := EnsureGPUDriverEnabled(ctx, c)
+
+			Expect(err).To(MatchError("NVIDIA driver is not enabled. Please set ClusterPolicy's driver.enabled to true"))
 		})
-	})
-	Describe("DetectGPUDriverType", func() {
+
+		It("returns the ClusterPolicy API error", func() {
+			listErr := errors.New("failed to retrieve ClusterPolicy")
+			c := fake.NewClientBuilder().WithScheme(scheme).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+						return listErr
+					},
+				}).Build()
+
+			err := EnsureGPUDriverEnabled(ctx, c)
+
+			Expect(err).To(MatchError("failed to get ClusterPolicy: failed to retrieve ClusterPolicy"))
+			Expect(errors.Is(err, listErr)).To(BeTrue())
+		})
+
 		It("returns a GPU Operator installation error when no ClusterPolicy exists", func() {
 			c := fake.NewClientBuilder().WithScheme(scheme).Build()
 
-			driverType, err := DetectGPUDriverType(ctx, c, nil, nil, "worker-1")
+			err := EnsureGPUDriverEnabled(ctx, c)
 
-			Expect(driverType).To(Equal(GPUDriverTypeNone))
 			Expect(err).To(HaveOccurred())
 			Expect(apierrors.IsNotFound(err)).To(BeTrue())
 			Expect(err.Error()).To(ContainSubstring("ClusterPolicy CR was not found. Please install GPU Operator:"))
@@ -192,42 +250,6 @@ var _ = Describe("GPU utility functions", func() {
 			Expect(apierrors.IsNotFound(err)).To(BeTrue())
 		})
 	})
-	Describe("hasNvidiaDriverDaemonsetPod", func() {
-		It("returns true when an NVIDIA driver pod is on the target node", func() {
-			pod := testPod("worker-1", corev1.PodRunning, corev1.ConditionTrue)
-			c := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(pod).
-				Build()
-
-			found, err := hasNvidiaDriverDaemonsetPod(ctx, c, "worker-1")
-
-			Expect(err).NotTo(HaveOccurred())
-			Expect(found).To(BeTrue())
-		})
-		It("returns false when an NVIDIA driver pod is not on the target node", func() {
-			pod := testPod("worker-2", corev1.PodRunning, corev1.ConditionTrue)
-			c := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(pod).
-				Build()
-
-			found, err := hasNvidiaDriverDaemonsetPod(ctx, c, "worker-1")
-
-			Expect(err).NotTo(HaveOccurred())
-			Expect(found).To(BeFalse())
-		})
-	})
-	Describe("hasHostNvidiaProcDriver", func() {
-		It("returns error when clientset or REST config is nil.", func() {
-			result, err := hasHostNvidiaProcDriver(ctx, nil, nil, "worker-1")
-
-			Expect(err).To(HaveOccurred())
-			Expect(result).To(BeFalse())
-			Expect(err.Error()).To(ContainSubstring("Kubernetes clientset or REST config is nil. Cannot check the host NVIDIA driver"))
-		})
-	})
-	
 	Describe("CheckGPUVisible", func() {
 		It("return true when GPU is visible (device resource type DRA)", func() {
 			deviceUUID := "device-uuid"
@@ -277,19 +299,19 @@ var _ = Describe("GPU utility functions", func() {
 				WithObjects(resourceSlice).
 				Build()
 
+			dtrClient := newFakeDeviceTaintClient()
 			resource := testComposableResource(deviceUUID)
 
-			Expect(CreateDeviceTaint(ctx, c, resource)).To(Succeed())
+			Expect(CreateDeviceTaint(ctx, c, dtrClient, resource)).To(Succeed())
 
-			taintRule := &v1alpha3.DeviceTaintRule{}
-			Expect(c.Get(ctx, client.ObjectKey{Name: "gpu-0-taint"}, taintRule)).To(Succeed())
-			Expect(taintRule.Spec.DeviceSelector.Driver).To(HaveValue(Equal("nvidia")))
-			Expect(taintRule.Spec.DeviceSelector.Pool).To(HaveValue(Equal("test1")))
-			Expect(taintRule.Spec.DeviceSelector.Device).To(HaveValue(Equal("gpu-0")))
-			Expect(taintRule.Spec.Taint).To(Equal(v1alpha3.DeviceTaint{
+			Expect(dtrClient.created).To(HaveKey("gpu-0-taint"))
+			Expect(dtrClient.created["gpu-0-taint"]).To(Equal(devicetaintrule.TaintSpec{
+				Driver: "nvidia",
+				Pool:   "test1",
+				Device: "gpu-0",
 				Key:    "k8s.io/device-uuid",
 				Value:  deviceUUID,
-				Effect: v1alpha3.DeviceTaintEffectNoSchedule,
+				Effect: "NoSchedule",
 			}))
 		})
 		It("skip creating DeviceTaintRule:", func() {
@@ -309,69 +331,58 @@ var _ = Describe("GPU utility functions", func() {
 				WithScheme(scheme).
 				WithObjects(resourceSlice).
 				Build()
-
+			dtrClient := newFakeDeviceTaintClient()
 			resource := testComposableResource(deviceUUID)
 
-			result := CreateDeviceTaint(ctx, c, resource)
-
-			Expect(result).To(BeNil())
+			Expect(CreateDeviceTaint(ctx, c, dtrClient, resource)).To(Succeed())
+			Expect(dtrClient.created).To(BeEmpty())
 		})
-		
 	})
 
 	Describe("DeleteDeviceTaint", func() {
 		It("delete the DeviceTaintRule", func() {
-			taintRule := &v1alpha3.DeviceTaintRule{
-				ObjectMeta: metav1.ObjectMeta{Name: "gpu-0-taint"},
-			}
-			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(taintRule).Build()
+			dtrClient := newFakeDeviceTaintClient("gpu-0-taint")
 			resource := &crov1alpha1.ComposableResource{
 				ObjectMeta: metav1.ObjectMeta{Name: "gpu-0"},
 			}
 
-			Expect(DeleteDeviceTaint(ctx, c, resource)).To(Succeed())
-
-			err := c.Get(ctx, client.ObjectKey{Name: "gpu-0-taint"}, &v1alpha3.DeviceTaintRule{})
-			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			Expect(DeleteDeviceTaint(ctx, dtrClient, resource)).To(Succeed())
+			Expect(dtrClient.deleted).To(HaveKey("gpu-0-taint"))
+			Expect(dtrClient.exists["gpu-0-taint"]).To(BeFalse())
 		})
 		It("DeviceTaintRule not exists", func() {
-			c := fake.NewClientBuilder().WithScheme(scheme).Build()
+			dtrClient := newFakeDeviceTaintClient()
 			resource := &crov1alpha1.ComposableResource{
 				ObjectMeta: metav1.ObjectMeta{Name: "gpu-0"},
 			}
 
-			Expect(DeleteDeviceTaint(ctx, c, resource)).To(Succeed())
-
-			err := c.Get(ctx, client.ObjectKey{Name: "gpu-0-taint"}, &v1alpha3.DeviceTaintRule{})
-			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			Expect(DeleteDeviceTaint(ctx, dtrClient, resource)).To(Succeed())
+			Expect(dtrClient.deleted).To(HaveKey("gpu-0-taint"))
 		})
 	})
 
 	Describe("HasDeviceTaint", func() {
 		It("returns true when the DeviceTaintRule exists", func() {
-			c := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(&v1alpha3.DeviceTaintRule{ObjectMeta: metav1.ObjectMeta{Name: "gpu-0-taint"}}).
-				Build()
+			dtrClient := newFakeDeviceTaintClient("gpu-0-taint")
 			resource := &crov1alpha1.ComposableResource{ObjectMeta: metav1.ObjectMeta{Name: "gpu-0"}}
 
-			hasTaint, err := HasDeviceTaint(ctx, c, resource)
+			hasTaint, err := HasDeviceTaint(ctx, dtrClient, resource)
 
 			Expect(err).NotTo(HaveOccurred())
 			Expect(hasTaint).To(BeTrue())
 		})
 
 		It("returns false when the DeviceTaintRule does not exist", func() {
-			c := fake.NewClientBuilder().WithScheme(scheme).Build()
+			dtrClient := newFakeDeviceTaintClient()
 			resource := &crov1alpha1.ComposableResource{ObjectMeta: metav1.ObjectMeta{Name: "gpu-0"}}
 
-			hasTaint, err := HasDeviceTaint(ctx, c, resource)
+			hasTaint, err := HasDeviceTaint(ctx, dtrClient, resource)
 
 			Expect(err).NotTo(HaveOccurred())
 			Expect(hasTaint).To(BeFalse())
 		})
-
 	})
+
 	Describe("getChrootCacheKey", func() {
 		It("returns ChrootCacheKey", func() {
 			pod := testPod("worker-1", corev1.PodRunning, corev1.ConditionTrue)
