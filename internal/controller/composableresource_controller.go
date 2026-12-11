@@ -264,7 +264,7 @@ func (r *ComposableResourceReconciler) handleAttachingState(ctx context.Context,
 			}
 		}
 	} else if deviceResourceType == "DRA" {
-		pod, reason, err := utils.FindReadyNvidiaDriverPod(ctx, r.Client, resource.Spec.TargetNode)
+		pod, reason, _, err := utils.FindReadyNvidiaDriverPod(ctx, r.Client, resource.Spec.TargetNode)
 		if err != nil {
 			return r.requeueOnErr(resource, err, "failed to check nvidia driver readiness", "composableResource", resource.Name)
 		}
