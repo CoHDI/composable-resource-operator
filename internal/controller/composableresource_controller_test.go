@@ -4656,7 +4656,7 @@ var _ = Describe("ComposableResource Controller", Ordered, func() {
 							Spec: corev1.PodSpec{
 								NodeName: "worker-0",
 								Containers: []corev1.Container{
-									{Name: "compute-domains", Image: "nvcr.io/nvidia/k8s-dra-driver-gpu"},
+									{Name: "compute-domains", Image: "registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu"},
 								},
 							},
 						}
@@ -4772,7 +4772,7 @@ var _ = Describe("ComposableResource Controller", Ordered, func() {
 							Spec: corev1.PodSpec{
 								NodeName: "worker-0",
 								Containers: []corev1.Container{
-									{Name: "compute-domains", Image: "nvcr.io/nvidia/k8s-dra-driver-gpu"},
+									{Name: "compute-domains", Image: "registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu"},
 								},
 							},
 						}
@@ -4927,7 +4927,7 @@ var _ = Describe("ComposableResource Controller", Ordered, func() {
 							Spec: corev1.PodSpec{
 								NodeName: "worker-0",
 								Containers: []corev1.Container{
-									{Name: "compute-domains", Image: "nvcr.io/nvidia/k8s-dra-driver-gpu"},
+									{Name: "compute-domains", Image: "registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu"},
 								},
 							},
 						}
@@ -5095,7 +5095,7 @@ var _ = Describe("ComposableResource Controller", Ordered, func() {
 							Spec: corev1.PodSpec{
 								NodeName: "worker-0",
 								Containers: []corev1.Container{
-									{Name: "compute-domains", Image: "nvcr.io/nvidia/k8s-dra-driver-gpu"},
+									{Name: "compute-domains", Image: "registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu"},
 								},
 							},
 						}
@@ -5255,7 +5255,7 @@ var _ = Describe("ComposableResource Controller", Ordered, func() {
 							Spec: corev1.PodSpec{
 								NodeName: "worker-0",
 								Containers: []corev1.Container{
-									{Name: "compute-domains", Image: "nvcr.io/nvidia/k8s-dra-driver-gpu"},
+									{Name: "compute-domains", Image: "registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu"},
 								},
 							},
 						}
@@ -5432,7 +5432,7 @@ var _ = Describe("ComposableResource Controller", Ordered, func() {
 							Spec: corev1.PodSpec{
 								NodeName: "worker-0",
 								Containers: []corev1.Container{
-									{Name: "compute-domains", Image: "nvcr.io/nvidia/k8s-dra-driver-gpu"},
+									{Name: "compute-domains", Image: "registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu"},
 								},
 							},
 						}
@@ -5603,7 +5603,7 @@ var _ = Describe("ComposableResource Controller", Ordered, func() {
 							Spec: corev1.PodSpec{
 								NodeName: "worker-0",
 								Containers: []corev1.Container{
-									{Name: "compute-domains", Image: "nvcr.io/nvidia/k8s-dra-driver-gpu"},
+									{Name: "compute-domains", Image: "registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu"},
 								},
 							},
 						}
@@ -5791,7 +5791,7 @@ var _ = Describe("ComposableResource Controller", Ordered, func() {
 							Spec: corev1.PodSpec{
 								NodeName: "worker-0",
 								Containers: []corev1.Container{
-									{Name: "compute-domains", Image: "nvcr.io/nvidia/k8s-dra-driver-gpu"},
+									{Name: "compute-domains", Image: "registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu"},
 								},
 							},
 						}
@@ -5841,32 +5841,6 @@ var _ = Describe("ComposableResource Controller", Ordered, func() {
 							},
 						}
 						Expect(k8sClient.Create(ctx, secret)).To(Succeed())
-
-						draDaemonset := &appsv1.DaemonSet{
-							ObjectMeta: metav1.ObjectMeta{
-								Name:      "dra-driver-nvidia-gpu-kubelet-plugin",
-								Namespace: "dra-driver-nvidia-gpu",
-							},
-							Spec: appsv1.DaemonSetSpec{
-								Selector: &metav1.LabelSelector{
-									MatchLabels: map[string]string{"app": "dra-driver-nvidia-gpu-kubelet-plugin"},
-								},
-								Template: corev1.PodTemplateSpec{
-									ObjectMeta: metav1.ObjectMeta{
-										Labels: map[string]string{"app": "dra-driver-nvidia-gpu-kubelet-plugin"},
-									},
-									Spec: corev1.PodSpec{
-										Containers: []corev1.Container{
-											{
-												Name:  "test-container",
-												Image: "nginx:alpine",
-											},
-										},
-									},
-								},
-							},
-						}
-						Expect(k8sClient.Create(ctx, draDaemonset)).NotTo(HaveOccurred())
 
 						resourceSlice := &resourcev1.ResourceSlice{
 							ObjectMeta: metav1.ObjectMeta{
@@ -9645,7 +9619,7 @@ var _ = Describe("ComposableResource Controller", Ordered, func() {
 						Spec: corev1.PodSpec{
 							NodeName: "worker-0",
 							Containers: []corev1.Container{
-								{Name: "compute-domains", Image: "nvcr.io/nvidia/k8s-dra-driver-gpu"},
+								{Name: "compute-domains", Image: "registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu"},
 							},
 						},
 					}
@@ -9788,6 +9762,7 @@ func TestHandleAttachingStateDriverReadiness(t *testing.T) {
 		podExists     bool
 		phase         corev1.PodPhase
 		ready         corev1.ConditionStatus
+		image         string
 		listFails     bool
 		statusFails   bool
 		initialError  string
@@ -9800,6 +9775,7 @@ func TestHandleAttachingStateDriverReadiness(t *testing.T) {
 		{name: "1 API error is saved", listFails: true, initialError: "previous error", wantError: searchErr.Error(), wantReturnErr: searchErr, wantUpdates: 1},
 		{name: "2 API error with failed status update", listFails: true, statusFails: true, initialError: "previous error", wantError: "previous error", wantReturnErr: searchErr, wantUpdates: 1},
 		{name: "3 ready pod continues to Online", podExists: true, phase: corev1.PodRunning, ready: corev1.ConditionTrue, initialError: "previous error", wantUpdates: 1, wantOnline: true},
+		{name: "image rejection is saved as an error", podExists: true, phase: corev1.PodRunning, ready: corev1.ConditionTrue, image: "busybox:latest", initialError: "previous error", wantError: `nvidia-driver-daemonset pod rejected on node worker-1: image "busybox:latest" is not allowed`, wantReturnErr: errors.New(`nvidia-driver-daemonset pod rejected on node worker-1: image "busybox:latest" is not allowed`), wantUpdates: 1},
 	}
 	for _, state := range []struct {
 		name      string
@@ -9824,6 +9800,7 @@ func TestHandleAttachingStateDriverReadiness(t *testing.T) {
 			g := NewWithT(t)
 			t.Setenv("DEVICE_RESOURCE_TYPE", "DRA")
 			t.Setenv("NVIDIA_GPU_OPERATOR_NAMESPACE", "gpu-operator")
+			t.Setenv("NVIDIA_GPU_OPERATOR_DRIVER_IMAGE_REPOSITORY_ALLOWLIST", "")
 			testCtx := context.Background()
 			testScheme := runtime.NewScheme()
 			g.Expect(corev1.AddToScheme(testScheme)).To(Succeed())
@@ -9860,12 +9837,19 @@ func TestHandleAttachingStateDriverReadiness(t *testing.T) {
 					},
 				})
 			if tc.podExists {
+				image := "nvcr.io/nvidia/driver"
+				if tc.image != "" {
+					image = tc.image
+				}
 				builder.WithObjects(&corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "nvidia-driver-pod", Namespace: "gpu-operator",
+						Name: "nvidia-driver-daemonset-test", Namespace: "gpu-operator",
 						Labels: map[string]string{"app.kubernetes.io/component": "nvidia-driver"},
 					},
-					Spec: corev1.PodSpec{NodeName: "worker-1"},
+					Spec: corev1.PodSpec{
+						NodeName:   "worker-1",
+						Containers: []corev1.Container{{Name: "nvidia-driver-ctr", Image: image}},
+					},
 					Status: corev1.PodStatus{
 						Phase:      tc.phase,
 						Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: tc.ready}},
@@ -9897,7 +9881,7 @@ func TestHandleAttachingStateDriverReadiness(t *testing.T) {
 				g.Expect(err).To(MatchError(tc.wantReturnErr.Error()))
 				if tc.listFails {
 					g.Expect(errors.Is(err, listErr)).To(BeTrue())
-				} else {
+				} else if tc.statusFails {
 					g.Expect(err).To(BeIdenticalTo(statusErr))
 				}
 			} else {

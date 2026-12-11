@@ -44,10 +44,26 @@ import (
 
 var gpusLog = ctrl.Log.WithName("utils_gpus")
 
+// NVIDIA-related environment variables are grouped by component:
+//   - NVIDIA_GPU_OPERATOR_*: GPU Operator settings.
+//   - NVIDIA_DRA_DRIVER_*: NVIDIA DRA Driver settings.
 const (
 	defaultNvidiaGpuOperatorNamespace = "gpu-operator"
+	// Ubuntu, RHEL and RHCOS/OpenShift nodes.
+	// OS differences are in the image tag, not the repository.
+	defaultNvidiaGPUOperatorDriverImageRepository = "nvcr.io/nvidia/driver"
+	// SLES nodes (including Rancher RKE2 on SLES) use SUSE driver images.
+	// GPU Operator builds the path as <driver.repository>/<driver.image>,
+	// so driver.repository=registry.suse.com/third-party/nvidia resolves to this.
+	suseNvidiaGPUOperatorDriverImageRepository   = "registry.suse.com/third-party/nvidia/driver"
+	defaultNvidiaDRAKubeletPluginImageRepository = "registry.k8s.io/dra-driver-nvidia/dra-driver-nvidia-gpu"
+	// The same DRA kubelet plugin image published by NVIDIA on NGC, used by the
+	// nvidia/dra-driver-nvidia-gpu Helm chart from helm.ngc.nvidia.com.
+	ngcNvidiaDRAKubeletPluginImageRepository = "nvcr.io/nvidia/dra-driver-nvidia-gpu"
 
 	nvidiaDriverRoot = "/run/nvidia/driver"
+
+	nvidiaDriverDaemonsetName = "nvidia-driver-daemonset"
 
 	nvidiaDRADriverName        = "dra-driver-nvidia-gpu"
 	nvidiaDRAKubeletPluginName = nvidiaDRADriverName + "-kubelet-plugin"
@@ -83,6 +99,58 @@ func NvidiaGpuOperatorNamespace() string {
 		return ns
 	}
 	return defaultNvidiaGpuOperatorNamespace
+}
+
+func nvidiaDRADriverNamespace() string {
+	if ns := os.Getenv("NVIDIA_DRA_DRIVER_NAMESPACE"); ns != "" {
+		return ns
+	}
+	return nvidiaDRADriverName
+}
+
+func nvidiaGPUOperatorDriverImageRepositoryAllowlist() []string {
+	if allowlist := os.Getenv("NVIDIA_GPU_OPERATOR_DRIVER_IMAGE_REPOSITORY_ALLOWLIST"); allowlist != "" {
+		repositories := strings.Split(allowlist, ",")
+		for i := range repositories {
+			repositories[i] = strings.TrimSpace(repositories[i])
+		}
+		return repositories
+	}
+	return []string{
+		defaultNvidiaGPUOperatorDriverImageRepository,
+		suseNvidiaGPUOperatorDriverImageRepository,
+	}
+}
+
+func nvidiaDRADriverKubeletPluginImageRepositoryAllowlist() []string {
+	if allowlist := os.Getenv("NVIDIA_DRA_DRIVER_KUBELET_PLUGIN_IMAGE_REPOSITORY_ALLOWLIST"); allowlist != "" {
+		repositories := strings.Split(allowlist, ",")
+		for i := range repositories {
+			repositories[i] = strings.TrimSpace(repositories[i])
+		}
+		return repositories
+	}
+	return []string{
+		defaultNvidiaDRAKubeletPluginImageRepository,
+		ngcNvidiaDRAKubeletPluginImageRepository,
+	}
+}
+
+func isImageRepositoryAllowed(image string, allowedRepositories []string) bool {
+	// Compare the repository, independently of the image tag or digest.
+	repository, _, _ := strings.Cut(image, "@")
+	if tag := strings.LastIndexByte(repository, ':'); tag > strings.LastIndexByte(repository, '/') {
+		repository = repository[:tag]
+	}
+	if repository == "" {
+		return false
+	}
+	for _, allowed := range allowedRepositories {
+		if repository == allowed {
+			return true
+		}
+	}
+	return false
 }
 
 func EnsureGPUDriverEnabled(ctx context.Context, c client.Client) error {
@@ -154,13 +222,17 @@ func CheckNoGPULoads(ctx context.Context, c client.Client, clientset *kubernetes
 		return err
 	}
 
-	pod, err := requireReadyNvidiaDriverPod(ctx, c, targetNodeName)
+	pod, reason, matchingPodExists, err := FindReadyNvidiaDriverPod(ctx, c, targetNodeName)
 	if err != nil {
-		if strings.Contains(err.Error(), "nvidia-driver-daemonset pod is not found") {
-			gpusLog.Info("nvidia-driver-daemonset Pod is not found, it means that there is no GPU on the node, so there is no load, skip it", "targetNodeName", targetNodeName, "targetGPUUUID", targetGPUUUID)
-			return nil
-		}
 		return err
+	}
+	if !matchingPodExists {
+		gpusLog.Info("no matching nvidia-driver-daemonset Pod found, skipping GPU load check", "targetNodeName", targetNodeName, "targetGPUUUID", targetGPUUUID, "reason", reason)
+		return nil
+	}
+	if pod == nil {
+		// A matching Pod exists but is not Running or not Ready.
+		return errors.New(reason)
 	}
 
 	command := []string{"/usr/bin/nvidia-smi", "--query-compute-apps=gpu_uuid,process_name", "--format=csv,noheader,nounits"}
@@ -218,11 +290,11 @@ func DrainGPU(ctx context.Context, c client.Client, clientset *kubernetes.Client
 
 	if deviceResourceType == "DRA" {
 		// OCP (K8S) + DRA
-		nvidiaPod, err := requireReadyNvidiaDriverPod(ctx, c, targetNodeName)
+		nvidiaPod, reason, matchingPodExists, err := FindReadyNvidiaDriverPod(ctx, c, targetNodeName)
 		if err != nil {
-			if !strings.Contains(err.Error(), "nvidia-driver-daemonset pod is not found") {
-				return err
-			}
+			return err
+		}
+		if !matchingPodExists {
 
 			// If the nvidia-driver-daemonset Pod is not found and GPU labels are gone from the target node, the GPU has already been drained.
 			checkNodeLabels, checkNodeLabelsErr := clientset.CoreV1().Nodes().Get(ctx, targetNodeName, metav1.GetOptions{})
@@ -232,11 +304,15 @@ func DrainGPU(ctx context.Context, c client.Client, clientset *kubernetes.Client
 			hasPciLabel := checkNodeLabels.Labels["feature.node.kubernetes.io/pci-10de.present"] == "true"
 			hasGpuLabel := checkNodeLabels.Labels["nvidia.com/gpu.present"] == "true"
 			if !hasPciLabel && !hasGpuLabel {
-				gpusLog.Info("GPU labels not present or 'false' on the target node (feature.node.kubernetes.io/pci-10de.present=true and nvidia.com/gpu.present=true not found). Drain is not required; skipping.", "targetNodeName", targetNodeName, "targetGPUUUID", targetGPUUUID)
+				gpusLog.Info("GPU labels not present or 'false' on the target node (feature.node.kubernetes.io/pci-10de.present=true and nvidia.com/gpu.present=true not found). Drain is not required; skipping.", "targetNodeName", targetNodeName, "targetGPUUUID", targetGPUUUID, "reason", reason)
 				return nil
 			}
 
-			return err
+			return errors.New(reason)
+		}
+		if nvidiaPod == nil {
+			// A matching Pod exists but is not Running or not Ready.
+			return errors.New(reason)
 		}
 		if err := killNvidiaPersistencedInDriverPod(ctx, clientset, restConfig, nvidiaPod); err != nil {
 			return err
@@ -656,7 +732,7 @@ func execCommandInPod(ctx context.Context, clientset *kubernetes.Clientset, rest
 }
 
 func requireReadyNvidiaDriverPod(ctx context.Context, c client.Client, targetNodeName string) (*corev1.Pod, error) {
-	pod, reason, err := FindReadyNvidiaDriverPod(ctx, c, targetNodeName)
+	pod, reason, _, err := FindReadyNvidiaDriverPod(ctx, c, targetNodeName)
 	if err != nil {
 		return nil, err
 	}
@@ -666,23 +742,38 @@ func requireReadyNvidiaDriverPod(ctx context.Context, c client.Client, targetNod
 	return pod, nil
 }
 
-func FindReadyNvidiaDriverPod(ctx context.Context, c client.Client, targetNodeName string) (*corev1.Pod, string, error) {
+// FindReadyNvidiaDriverPod reports matching Pod existence, returns a Pod only when Running and Ready, and returns an error on API or Pod validation failures.
+func FindReadyNvidiaDriverPod(ctx context.Context, c client.Client, targetNodeName string) (readyPod *corev1.Pod, reason string, matchingPodExists bool, err error) {
 	podList := &corev1.PodList{}
 	listOpts := []client.ListOption{
 		client.InNamespace(NvidiaGpuOperatorNamespace()),
 		client.MatchingLabels{"app.kubernetes.io/component": "nvidia-driver"},
 	}
 	if err := c.List(ctx, podList, listOpts...); err != nil {
-		return nil, "", fmt.Errorf("failed to list pods: %w", err)
+		return nil, "", false, fmt.Errorf("failed to list pods: %w", err)
+	}
+	notFoundReason := fmt.Sprintf("nvidia-driver-daemonset pod is not found on node %s", targetNodeName)
+	if len(podList.Items) == 0 {
+		return nil, notFoundReason, false, nil
 	}
 
-	foundOnNode := false
+	allowedRepositories := nvidiaGPUOperatorDriverImageRepositoryAllowlist()
+	rejectionReason := ""
 	for i := range podList.Items {
 		pod := &podList.Items[i]
-		if pod.Spec.NodeName != targetNodeName {
+		if pod.Spec.NodeName != targetNodeName || !strings.HasPrefix(pod.Name, nvidiaDriverDaemonsetName+"-") {
 			continue
 		}
-		foundOnNode = true
+		if len(pod.Spec.Containers) == 0 {
+			rejectionReason = "pod has no containers"
+			continue
+		}
+		// GPU commands run in Containers[0], so validate that same container.
+		if !isImageRepositoryAllowed(pod.Spec.Containers[0].Image, allowedRepositories) {
+			rejectionReason = fmt.Sprintf("image %q is not allowed", pod.Spec.Containers[0].Image)
+			continue
+		}
+		matchingPodExists = true
 		if pod.Status.Phase == corev1.PodRunning {
 			podReady := false
 			for _, cond := range pod.Status.Conditions {
@@ -692,35 +783,63 @@ func FindReadyNvidiaDriverPod(ctx context.Context, c client.Client, targetNodeNa
 				}
 			}
 			if !podReady {
-				gpusLog.Info("nvidia-driver-daemonset pod is still installing on node", "targetNodeName", targetNodeName, "podName", pod.Name)
-				return nil, fmt.Sprintf("nvidia-driver-daemonset pod is not ready on node %s", targetNodeName), nil
+				return nil, fmt.Sprintf("nvidia-driver-daemonset pod is not ready on node %s", targetNodeName), true, nil
 			}
-			return pod, "", nil
+			return pod, "", true, nil
 		}
 	}
 
-	if !foundOnNode {
-		return nil, fmt.Sprintf("nvidia-driver-daemonset pod is not found on node %s", targetNodeName), nil
+	if !matchingPodExists {
+		if rejectionReason != "" {
+			reason := fmt.Sprintf("nvidia-driver-daemonset pod rejected on node %s: %s", targetNodeName, rejectionReason)
+			return nil, reason, false, errors.New(reason)
+		}
+		return nil, notFoundReason, false, nil
 	}
 
-	return nil, fmt.Sprintf("nvidia-driver-daemonset pod is not running on node %s", targetNodeName), nil
+	return nil, fmt.Sprintf("nvidia-driver-daemonset pod is not running on node %s", targetNodeName), true, nil
 }
 
-func getDRAKubeletPluginPod(ctx context.Context, clientset *kubernetes.Clientset, targetNodeName string) (*corev1.Pod, error) {
-	pods, err := clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{
+func getDRAKubeletPluginPod(ctx context.Context, clientset kubernetes.Interface, targetNodeName string) (*corev1.Pod, error) {
+	namespace := nvidiaDRADriverNamespace()
+	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: fmt.Sprintf("app.kubernetes.io/name=%s", nvidiaDRADriverName),
 		FieldSelector: fmt.Sprintf("spec.nodeName=%s", targetNodeName),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list pods: %v", err)
 	}
+	if len(pods.Items) == 0 {
+		return nil, nil
+	}
 
-	for _, pod := range pods.Items {
-		if strings.HasPrefix(pod.Name, nvidiaDRAKubeletPluginName) {
-			return &pod, nil
+	allowedRepositories := nvidiaDRADriverKubeletPluginImageRepositoryAllowlist()
+	rejectionReason := ""
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !strings.HasPrefix(pod.Name, nvidiaDRAKubeletPluginName+"-") {
+			continue
+		}
+		if len(pod.Spec.Containers) == 0 {
+			rejectionReason = "pod has no containers"
+			continue
+		}
+		imagesAllowed := true
+		for _, container := range pod.Spec.Containers {
+			if !isImageRepositoryAllowed(container.Image, allowedRepositories) {
+				rejectionReason = fmt.Sprintf("container %q image %q is not allowed", container.Name, container.Image)
+				imagesAllowed = false
+				break
+			}
+		}
+		if imagesAllowed {
+			return pod, nil
 		}
 	}
 
+	if rejectionReason != "" {
+		return nil, fmt.Errorf("DRA kubelet plugin pod rejected on node %s: %s", targetNodeName, rejectionReason)
+	}
 	return nil, nil
 }
 
